@@ -4,6 +4,24 @@ Challenge técnico — Senior Backend Developer, Ligo Tech. Servicio de recarga 
 vía pasarela de pagos externa, con idempotencia real multi-pod, máquina de estados explícita y
 manejo robusto de webhooks duplicados/fuera de orden.
 
+## Inicio rápido
+
+Requisitos: Docker y `make` (ya viene instalado en macOS/Linux).
+
+```bash
+make demo-up   # Postgres + Redis + migración automática + 2 réplicas de la app (app1, app2)
+make demo      # 10 requests concurrentes a los 2 pods, misma Idempotency-Key, y verifica en la DB
+```
+
+Con esos dos comandos ya queda todo levantado y la idempotencia multi-pod probada de punta a punta
+contra contenedores reales. `make help` lista el resto (tests, otros escenarios de demo, desarrollo
+local). Índice de este README:
+
+[Resumen](#resumen) · [Arquitectura](#arquitectura) · [Endpoints](#endpoints) ·
+[Idempotencia/concurrencia](#estrategia-de-idempotencia-concurrencia-y-retry-resumen) ·
+[Máquina de estados](#máquina-de-estados-resumen) · [Webhooks](#manejo-de-webhooks-resumen) ·
+[Cómo correr](#cómo-correr) · [Tests](#tests) · [Uso del agente de IA](#qué-le-pedí-al-agente-de-ia-y-qué-corregí)
+
 ## Resumen
 
 - **Qué hace:** recibe `POST /cash-in`, cobra a un proveedor de pagos (simulado) y acredita saldo;
@@ -16,7 +34,6 @@ manejo robusto de webhooks duplicados/fuera de orden.
 - **Stack:** NestJS 11 · PostgreSQL 18 · Prisma 7 · Redis 8 · Docker Compose.
 - **Estado:** 21 tests en verde (8 unitarios + 13 e2e), demo multi-pod verificada con contenedores
   reales, 10 hallazgos de una auditoría de código encontrados y corregidos (ver más abajo).
-- **Para levantarlo y probarlo ya:** ver [Cómo correr](#cómo-correr) — `make demo-up && make demo`.
 
 El razonamiento y las decisiones de diseño completas están en [`docs/`](./docs) — este README es el
 resumen ejecutable. En particular:
@@ -152,28 +169,8 @@ El PDF no da un proveedor real. `FakePaymentProviderService` simula el comportam
 
 Node 24+, pnpm 10+, Docker, `make` (viene preinstalado en macOS/Linux).
 
-Todos los comandos del proyecto están en el `Makefile` — `make help` los lista con descripción:
-
-```bash
-$ make help
-  build          Compila el proyecto (tsc)
-  clean          Detiene y borra contenedores + volúmenes (reset total, simula un clon nuevo)
-  demo-fail      Demo forzando fallo del proveedor
-  demo-timeout   Demo forzando timeout + reconciliación por webhook
-  demo-up        Levanta el stack completo: Postgres + Redis + migración + app1/app2
-  demo           Demo de idempotencia multi-pod (escenario de éxito)
-  dev            Levanta infra + corre la app en modo watch
-  down           Detiene los contenedores (conserva los datos)
-  help           Muestra esta ayuda
-  infra-up       Levanta solo Postgres + Redis (desarrollo local)
-  install        Instala dependencias (pnpm)
-  lint           Lint + type-check
-  logs           Logs en vivo de app1 y app2
-  migrate        Aplica migraciones a la DB de desarrollo
-  test-db        Crea y migra la DB de test (wallet_cashin_test), si hace falta
-  test-e2e       Tests e2e (idempotencia, concurrencia, webhooks, fallos)
-  test           Tests unitarios (máquina de estados)
-```
+Todos los comandos del proyecto están en el `Makefile` — corre `make help` para verlos todos con
+descripción (instalar, desarrollo local, demo, tests, logs, limpiar).
 
 ### Desarrollo local (un solo pod, para iterar)
 
