@@ -157,8 +157,20 @@ Levanta Postgres, Redis, y **dos instancias independientes** de la app (`app1` e
 en `:3002`) compartiendo la misma base de datos y Redis — exactamente el escenario "5 pods reciben
 la misma Idempotency-Key" del PDF.
 
-Verificación real (no simulada) de idempotencia multi-pod — 10 requests concurrentes, 5 a cada pod,
-con la misma `Idempotency-Key`:
+Verificación real (no simulada) de idempotencia multi-pod:
+
+```bash
+./scripts/demo-multipod.sh          # 5 requests por pod (10 total), amount .00 = éxito
+./scripts/demo-multipod.sh 10       # 10 requests por pod (20 total)
+./scripts/demo-multipod.sh 5 10.01  # fuerza fallo del proveedor
+./scripts/demo-multipod.sh 5 10.02  # fuerza timeout + reconciliación
+```
+
+Dispara N requests concurrentes con la misma `Idempotency-Key` repartidos entre `app1` y `app2`,
+muestra una tabla con pod/estado/tiempo de cada respuesta, y confirma directamente en Postgres
+(no solo por la respuesta HTTP) que solo existe **una** operación y que el saldo no se duplicó.
+
+Equivalente manual con `curl`, por si prefieres verlo sin el script:
 
 ```bash
 KEY=$(uuidgen)
@@ -172,10 +184,6 @@ for i in 1 2 3 4 5; do
 done
 wait
 ```
-
-Resultado verificado: las 10 respuestas devuelven el **mismo** `operation_id`, y el saldo final
-queda en `33.00` (no `165.00`) — un solo `INSERT` ganó la carrera en Postgres sin importar a qué
-pod llegó cada request.
 
 ### Tests
 
@@ -248,6 +256,7 @@ test/               # e2e (supertest + Nest TestingModule)
 prisma/             # schema + migraciones
 docs/               # spec y decisiones de diseño (ver arriba)
 docker-compose.yml  # postgres + redis + 2 réplicas de la app
+scripts/            # demo-multipod.sh — verificación en vivo de idempotencia multi-pod
 ```
 
 ## Limitaciones conocidas / trabajo futuro

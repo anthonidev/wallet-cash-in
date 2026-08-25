@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Demo: idempotencia real multi-pod.
+#
+# Dispara N requests concurrentes (mitad a app1:3001, mitad a app2:3002) con
+# la MISMA Idempotency-Key, y muestra en una tabla legible que todas
+# resuelven a un único operation_id — el escenario "5 pods reciben la misma
+# Idempotency-Key" del PDF, contra contenedores reales.
+#
+# Uso:
+#   ./scripts/demo-multipod.sh              # 5 requests por pod (10 total)
+#   ./scripts/demo-multipod.sh 10           # 10 requests por pod (20 total)
+#   ./scripts/demo-multipod.sh 5 10.01      # fuerza fallo del proveedor
+#   ./scripts/demo-multipod.sh 5 10.02      # fuerza timeout + reconciliación
+set -euo pipefail
+
+BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
+GREEN='\033[32m'; YELLOW='\033[33m'; RED='\033[31m'; CYAN='\033[36m'
+
+APP1="http://localhost:3001"
+APP2="http://localhost:3002"
+REQUESTS_PER_POD="${1:-5}"
+AMOUNT="${2:-33.00}"
+USER_ID="usr_demo_$(date +%s)"
+KEY=$(uuidgen)
+
+TMPDIR=$(mktemp -d)
+trap 'rm -rf "$TMPDIR"' EXIT
+
+cd "$(dirname "$0")/.."
+
+echo -e "${BOLD}Wallet Cash-In — demo de idempotencia multi-pod${RESET}"
+echo
+
+echo -e "${DIM}Verificando que docker compose esté arriba...${RESET}"
+for svc in postgres redis app1 app2; do
+  state=$(docker compose ps "$svc" --format json 2>/dev/null | jq -rs '.[0].State // "missing"')
+  if [[ "$state" != "running" ]]; then
+    echo -e "${RED}✗ $svc no está corriendo (estado: $state).${RESET}"
+    echo -e "  Corre primero: ${CYAN}docker compose up -d --build${RESET}"
+    exit 1
+  fi
+done
+echo -e "${GREEN}✓ postgres, redis, app1, app2 arriba${RESET}"
+echo
+
+TOTAL=$((REQUESTS_PER_POD * 2))
+echo -e "${BOLD}Idempotency-Key:${RESET} $KEY"
+echo -e "${BOLD}user_id:${RESET} $USER_ID   ${BOLD}amount:${RESET} $AMOUNT PEN"
+echo -e "${DIM}Disparando $TOTAL requests concurrentes ($REQUESTS_PER_POD → app1, $REQUESTS_PER_POD → app2), misma Idempotency-Key...${RESET}"
+echo
+
+fire() {
+  local pod=$1 url=$2 idx=$3
+  local start end elapsed http_code
+  start=$(date +%s.%N)
+  http_code=$(curl -s -o "$TMPDIR/${pod}_${idx}.json" -w '%{http_code}' \
+    -X POST "$url/cash-in" \
+    -H "Content-Type: application/json" \
+    -H "Idempotency-Key: $KEY" \
+    -d "{\"user_id\":\"$USER_ID\",\"amount\":$AMOUNT,\"currency\":\"PEN\",\"payment_method\":\"card_xyz\"}")
+  end=$(date +%s.%N)
+  elapsed=$(echo "$end - $start" | bc)
+  printf '%s|%s|%s|%.3f\n' "$pod" "$idx" "$http_code" "$elapsed" >> "$TMPDIR/results.txt"
+}
+
+for i in $(seq 1 "$REQUESTS_PER_POD"); do
+  fire "app1" "$APP1" "$i" &
+  fire "app2" "$APP2" "$i" &
+done
+wait
+
+printf "${BOLD}%-6s %-4s %-6s %-9s %-19s %-10s${RESET}\n" "POD" "#" "HTTP" "TIEMPO" "OPERATION_ID" "ESTADO"
+printf '%s\n' "-------------------------------------------------------------------"
+
+while IFS='|' read -r pod idx http elapsed; do
+  jsonfile="$TMPDIR/${pod}_${idx}.json"
+  status=$(jq -r '.status // "error"' "$jsonfile" 2>/dev/null || echo "error")
+  op_id=$(jq -r '.operation_id // "-"' "$jsonfile" 2>/dev/null || echo "-")
+  echo "$op_id" >> "$TMPDIR/opids.txt"
+
+  color=$YELLOW
+  case "$status" in
+    completed) color=$GREEN ;;
+    failed) color=$RED ;;
+  esac
+
+  printf "%-6s %-4s %-6s %-9s %-19s ${color}%-10s${RESET}\n" \
+    "$pod" "$idx" "$http" "${elapsed}s" "${op_id:0:18}" "$status"
+done < <(sort -t'|' -k4 -n "$TMPDIR/results.txt")
+
+echo
+
+UNIQUE_OPS=$(sort -u "$TMPDIR/opids.txt" | wc -l | tr -d ' ')
+if [[ "$UNIQUE_OPS" -eq 1 ]]; then
+  echo -e "${GREEN}✓ Un único operation_id entre los $TOTAL requests — idempotencia multi-pod OK${RESET}"
+else
+  echo -e "${RED}✗ Se generaron $UNIQUE_OPS operation_id distintos — esto NO debería pasar${RESET}"
+fi
+
+echo -e "${DIM}Confirmando en Postgres (fuente de verdad, no la respuesta HTTP)...${RESET}"
+DB_COUNT=$(docker compose exec -T postgres psql -U walletuser -d wallet_cashin -tAc \
+  "SELECT count(*) FROM operations WHERE idempotency_key = '$KEY';")
+DB_BALANCE=$(docker compose exec -T postgres psql -U walletuser -d wallet_cashin -tAc \
+  "SELECT balance FROM wallets WHERE user_id = '$USER_ID';")
+
+echo -e "  operations con esta key en la DB: ${BOLD}${DB_COUNT}${RESET} (esperado: 1)"
+if [[ -n "$DB_BALANCE" ]]; then
+  echo -e "  balance final de $USER_ID:        ${BOLD}${DB_BALANCE}${RESET} (esperado: $AMOUNT)"
+else
+  echo -e "  ${DIM}(sin saldo acreditado aún — normal si amount forzó fallo/timeout)${RESET}"
+fi
+
+echo
+if [[ "$DB_COUNT" == "1" ]]; then
+  echo -e "${GREEN}${BOLD}RESULTADO: idempotencia multi-pod verificada en la base de datos.${RESET}"
+else
+  echo -e "${RED}${BOLD}RESULTADO: FALLO — hay $DB_COUNT operaciones para la misma Idempotency-Key.${RESET}"
+  exit 1
+fi
