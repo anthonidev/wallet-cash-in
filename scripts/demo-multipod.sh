@@ -43,9 +43,22 @@ done
 echo -e "${GREEN}✓ postgres, redis, app1, app2 arriba${RESET}"
 echo
 
+# El mock de proveedor decide éxito/fallo/timeout según los últimos 2
+# dígitos del amount (ver src/payment-provider/fake-payment-provider.service.ts).
+# Se detecta acá solo para mostrar un rótulo claro, no afecta el request.
+CENTS=$(awk -v a="$AMOUNT" 'BEGIN{c=int(a*100+0.5)%100; printf "%02d", c}')
+case "$CENTS" in
+  00) SCENARIO="ÉXITO"; SCENARIO_COLOR=$GREEN; SCENARIO_NOTE="" ;;
+  01) SCENARIO="FALLO DEL PROVEEDOR (forzado)"; SCENARIO_COLOR=$RED; SCENARIO_NOTE="" ;;
+  02) SCENARIO="TIMEOUT DEL PROVEEDOR (forzado)"; SCENARIO_COLOR=$YELLOW
+      SCENARIO_NOTE=" — la operación ganadora tardará ~5s en responder: es el timeout configurado del proveedor (PAYMENT_PROVIDER_TIMEOUT_MS) haciendo su trabajo, no que el script se cuelgue." ;;
+  *)  SCENARIO="ÉXITO (latencia simulada)"; SCENARIO_COLOR=$GREEN; SCENARIO_NOTE="" ;;
+esac
+
 TOTAL=$((REQUESTS_PER_POD * 2))
 echo -e "${BOLD}Idempotency-Key:${RESET} $KEY"
 echo -e "${BOLD}user_id:${RESET} $USER_ID   ${BOLD}amount:${RESET} $AMOUNT PEN"
+echo -e "${BOLD}Escenario:${RESET} ${SCENARIO_COLOR}${SCENARIO}${RESET}${DIM}${SCENARIO_NOTE}${RESET}"
 echo -e "${DIM}Disparando $TOTAL requests concurrentes ($REQUESTS_PER_POD → app1, $REQUESTS_PER_POD → app2), misma Idempotency-Key...${RESET}"
 echo
 
@@ -86,6 +99,11 @@ while IFS='|' read -r pod idx http elapsed; do
 
   printf "%-6s %-4s %-6s %-9s %-19s ${color}%-10s${RESET}\n" \
     "$pod" "$idx" "$http" "${elapsed}s" "${op_id:0:18}" "$status"
+
+  # La última fila (mayor tiempo, la lista va ordenada ascendente) es la
+  # request que realmente esperó al proveedor y llegó a un estado final —
+  # las demás solo leyeron "en curso" y volvieron rápido.
+  FINAL_STATUS="$status"
 done < <(sort -t'|' -k4 -n "$TMPDIR/results.txt")
 
 echo
@@ -112,7 +130,16 @@ fi
 
 echo
 if [[ "$DB_COUNT" == "1" ]]; then
-  echo -e "${GREEN}${BOLD}RESULTADO: idempotencia multi-pod verificada en la base de datos.${RESET}"
+  case "$FINAL_STATUS" in
+    completed)
+      echo -e "${GREEN}${BOLD}RESULTADO: cash-in exitoso — saldo acreditado una sola vez pese a los $TOTAL requests concurrentes.${RESET}" ;;
+    failed)
+      echo -e "${GREEN}${BOLD}RESULTADO: fallo del proveedor manejado correctamente — la operación quedó FAILED sin acreditar saldo ni duplicar el intento.${RESET}" ;;
+    timeout_reconciling)
+      echo -e "${GREEN}${BOLD}RESULTADO: timeout manejado correctamente — la operación quedó TIMEOUT_RECONCILING esperando confirmación por webhook, sin reintentar el cobro.${RESET}" ;;
+    *)
+      echo -e "${GREEN}${BOLD}RESULTADO: idempotencia multi-pod verificada en la base de datos (estado final: $FINAL_STATUS).${RESET}" ;;
+  esac
 else
   echo -e "${RED}${BOLD}RESULTADO: FALLO — hay $DB_COUNT operaciones para la misma Idempotency-Key.${RESET}"
   exit 1
