@@ -1,0 +1,159 @@
+import type { INestApplication } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import type { PrismaClient } from '../generated/prisma/client';
+import { createTestApp, createTestPrisma } from './helpers';
+
+describe('POST /cash-in (e2e)', () => {
+  let app: INestApplication<App>;
+  let prisma: PrismaClient;
+
+  beforeAll(async () => {
+    app = await createTestApp();
+    prisma = createTestPrisma();
+  });
+
+  afterAll(async () => {
+    await prisma.$disconnect();
+    await app.close();
+  });
+
+  function cashIn(idempotencyKey: string, body: Record<string, unknown>) {
+    return request(app.getHttpServer())
+      .post('/cash-in')
+      .set('Idempotency-Key', idempotencyKey)
+      .send(body);
+  }
+
+  it('procesa un cash-in exitoso y acredita el saldo (amount .00 = éxito simulado)', async () => {
+    const userId = `usr_${randomUUID()}`;
+    const key = randomUUID();
+
+    const res = await cashIn(key, {
+      user_id: userId,
+      amount: 40.0,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('completed');
+    expect(res.body.new_balance).toBe(40);
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    expect(Number(wallet?.balance)).toBe(40);
+  });
+
+  it('es idempotente ante reintentos secuenciales con la misma Idempotency-Key (doble click / retry de la app)', async () => {
+    const userId = `usr_${randomUUID()}`;
+    const key = randomUUID();
+    const body = {
+      user_id: userId,
+      amount: 15.0,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    };
+
+    const first = await cashIn(key, body);
+    const second = await cashIn(key, body);
+    const third = await cashIn(key, body);
+
+    expect(first.body.operation_id).toBeDefined();
+    expect(second.body.operation_id).toBe(first.body.operation_id);
+    expect(third.body.operation_id).toBe(first.body.operation_id);
+
+    const operations = await prisma.operation.count({
+      where: { idempotencyKey: key },
+    });
+    expect(operations).toBe(1);
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    // Si no fuera idempotente, 3 requests habrían acreditado 45 en vez de 15.
+    expect(Number(wallet?.balance)).toBe(15);
+  });
+
+  it('es idempotente bajo concurrencia real: N requests simultáneos con la misma key producen una única operación (simula multi-pod)', async () => {
+    const userId = `usr_${randomUUID()}`;
+    const key = randomUUID();
+    const body = {
+      user_id: userId,
+      amount: 20.0,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    };
+
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () => cashIn(key, body)),
+    );
+
+    const operationIds = new Set(responses.map((r) => r.body.operation_id));
+    expect(operationIds.size).toBe(1);
+
+    const operations = await prisma.operation.count({
+      where: { idempotencyKey: key },
+    });
+    expect(operations).toBe(1);
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    expect(Number(wallet?.balance)).toBe(20);
+  });
+
+  it('maneja el fallo del proveedor sin acreditar saldo (amount .01 = fallo simulado)', async () => {
+    const userId = `usr_${randomUUID()}`;
+    const key = randomUUID();
+
+    const res = await cashIn(key, {
+      user_id: userId,
+      amount: 30.01,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('failed');
+    expect(res.body.new_balance).toBeNull();
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    expect(wallet).toBeNull();
+  });
+
+  it('deja la operación en TIMEOUT_RECONCILING cuando el proveedor no responde a tiempo (amount .02), sin acreditar saldo ni cobrar dos veces al reintentar', async () => {
+    const userId = `usr_${randomUUID()}`;
+    const key = randomUUID();
+    const body = {
+      user_id: userId,
+      amount: 10.02,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    };
+
+    const res = await cashIn(key, body);
+
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe('timeout_reconciling');
+    expect(res.body.new_balance).toBeNull();
+
+    // El cliente reintenta (misma Idempotency-Key): NO debe volver a llamar
+    // al proveedor ni cambiar el resultado, solo devolver el estado actual.
+    const retry = await cashIn(key, body);
+    expect(retry.body.operation_id).toBe(res.body.operation_id);
+    expect(retry.body.status).toBe('timeout_reconciling');
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    expect(wallet).toBeNull();
+  });
+
+  it('rechaza el request si falta el header Idempotency-Key', async () => {
+    const res = await request(app.getHttpServer())
+      .post('/cash-in')
+      .send({
+        user_id: `usr_${randomUUID()}`,
+        amount: 10,
+        currency: 'PEN',
+        payment_method: 'card_xyz',
+      });
+
+    expect(res.status).toBe(400);
+  });
+});
