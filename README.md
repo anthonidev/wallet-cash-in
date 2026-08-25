@@ -1,5 +1,13 @@
 # Wallet Cash-In
 
+![NestJS](https://img.shields.io/badge/NestJS-11-E0234E?logo=nestjs&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-8-DC382D?logo=redis&logoColor=white)
+![Prisma](https://img.shields.io/badge/Prisma-7-2D3748?logo=prisma&logoColor=white)
+![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![Jest](https://img.shields.io/badge/tests-22%20passing-15C213?logo=jest&logoColor=white)
+
 Challenge técnico — Senior Backend Developer, Ligo Tech. Servicio de recarga de saldo (Cash-In)
 vía pasarela de pagos externa, con idempotencia real multi-pod, máquina de estados explícita y
 manejo robusto de webhooks duplicados/fuera de orden.
@@ -190,13 +198,23 @@ make demo      # dispara 10 requests concurrentes repartidos entre los 2 pods
 ```
 
 `make demo` muestra una tabla (pod / HTTP / tiempo / estado) y confirma directamente en Postgres
-—no solo por la respuesta HTTP— que solo existe **una** operación y que el saldo no se duplicó.
-También hay `make demo-fail` (fuerza fallo del proveedor) y `make demo-timeout` — esta última no
-solo fuerza el timeout: al quedar la operación en `TIMEOUT_RECONCILING`, el script manda el webhook
-que la resuelve y muestra la transición a `COMPLETED` con saldo acreditado. Es, en vivo, la
-respuesta a la pregunta central del PDF ("el proveedor cobra, hay timeout, ¿cómo evitas cobrar dos
-veces cuando la confirmación llega tarde?"). Detalle del script y el equivalente manual con `curl`
-en [`scripts/demo-multipod.sh`](./scripts/demo-multipod.sh).
+—no solo por la respuesta HTTP— que solo existe **una** operación y que el saldo no se duplicó:
+
+![Salida de make demo: 10 requests a 2 pods, un único operation_id, saldo acreditado una sola vez](./example/demo.png)
+
+También hay `make demo-fail` (fuerza fallo del proveedor):
+
+![Salida de make demo-fail: la operación queda FAILED sin acreditar saldo ni duplicar el intento](./example/demo-fail.png)
+
+Y `make demo-timeout` — esta no solo fuerza el timeout: al quedar la operación en
+`TIMEOUT_RECONCILING`, el script manda el webhook que la resuelve y muestra la transición a
+`COMPLETED` con saldo acreditado. Es, en vivo, la respuesta a la pregunta central del PDF ("el
+proveedor cobra, hay timeout, ¿cómo evitas cobrar dos veces cuando la confirmación llega tarde?"):
+
+![Salida de make demo-timeout: timeout forzado, resuelto por webhook, operación pasa a COMPLETED](./example/demo-timeout.png)
+
+Detalle del script y el equivalente manual con `curl` en
+[`scripts/demo-multipod.sh`](./scripts/demo-multipod.sh).
 
 Para repetir la demo simulando un clon nuevo del repo (Postgres vacío de verdad):
 
@@ -286,6 +304,7 @@ docs/               # spec y decisiones de diseño (ver arriba)
 docker-compose.yml  # postgres + redis + 2 réplicas de la app
 scripts/            # demo-multipod.sh — verificación en vivo de idempotencia multi-pod
 Makefile            # make help — todos los comandos (dev, demo, tests)
+example/            # capturas reales de make demo / demo-fail / demo-timeout
 ```
 
 ## Limitaciones conocidas / trabajo futuro
