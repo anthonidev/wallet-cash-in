@@ -14,7 +14,7 @@ manejo robusto de webhooks duplicados/fuera de orden.
 - **Cómo se logra:** Postgres (`UNIQUE(idempotency_key)`) como fuente de verdad + Redis como lock
   de coordinación de corta duración — nunca al revés. Detalle en la sección de abajo.
 - **Stack:** NestJS 11 · PostgreSQL 18 · Prisma 7 · Redis 8 · Docker Compose.
-- **Estado:** 20 tests en verde (8 unitarios + 12 e2e), demo multi-pod verificada con contenedores
+- **Estado:** 21 tests en verde (8 unitarios + 13 e2e), demo multi-pod verificada con contenedores
   reales, 10 hallazgos de una auditoría de código encontrados y corregidos (ver más abajo).
 - **Para levantarlo y probarlo ya:** ver [Cómo correr](#cómo-correr) — `make demo-up && make demo`.
 
@@ -191,9 +191,12 @@ make demo      # dispara 10 requests concurrentes repartidos entre los 2 pods
 
 `make demo` muestra una tabla (pod / HTTP / tiempo / estado) y confirma directamente en Postgres
 —no solo por la respuesta HTTP— que solo existe **una** operación y que el saldo no se duplicó.
-También hay `make demo-fail` (fuerza fallo del proveedor) y `make demo-timeout` (fuerza timeout +
-reconciliación por webhook). Detalle del script y el equivalente manual con `curl` en
-[`scripts/demo-multipod.sh`](./scripts/demo-multipod.sh).
+También hay `make demo-fail` (fuerza fallo del proveedor) y `make demo-timeout` — esta última no
+solo fuerza el timeout: al quedar la operación en `TIMEOUT_RECONCILING`, el script manda el webhook
+que la resuelve y muestra la transición a `COMPLETED` con saldo acreditado. Es, en vivo, la
+respuesta a la pregunta central del PDF ("el proveedor cobra, hay timeout, ¿cómo evitas cobrar dos
+veces cuando la confirmación llega tarde?"). Detalle del script y el equivalente manual con `curl`
+en [`scripts/demo-multipod.sh`](./scripts/demo-multipod.sh).
 
 Para repetir la demo simulando un clon nuevo del repo (Postgres vacío de verdad):
 
@@ -212,11 +215,12 @@ make test-e2e   # e2e: idempotencia/concurrencia, duplicidad de webhook, éxito,
 `wallet_cashin_test`, Redis logical DB 1) para no pisar los datos de desarrollo — `make test-e2e`
 crea y migra esa DB sola si hace falta (target `test-db`).
 
-Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 12 e2e = 20 tests):
+Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 13 e2e = 21 tests):
 
 | Requisito | Test |
 |---|---|
 | Idempotencia (multi-pod/concurrencia) | `cash-in.e2e-spec.ts`: reintentos secuenciales + `Promise.all` con 10 requests simultáneos |
+| Race condition sobre el saldo (escenario explícito del PDF) | `cash-in.e2e-spec.ts`: 5 cash-ins concurrentes, keys distintas, mismo usuario — el balance final es la suma exacta, ningún update se pierde |
 | Duplicidad (webhook) | `webhooks.e2e-spec.ts`: mismo `event_id` dos veces, saldo acreditado una sola vez |
 | Éxito | `cash-in.e2e-spec.ts`: `amount` `.00`, saldo acreditado |
 | Fallo del proveedor | `cash-in.e2e-spec.ts`: `amount` `.01`, sin acreditar saldo |

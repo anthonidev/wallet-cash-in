@@ -99,6 +99,37 @@ describe('POST /cash-in (e2e)', () => {
     expect(Number(wallet?.balance)).toBe(20);
   });
 
+  it('no pierde updates de saldo bajo carrera real: N cash-ins concurrentes con Idempotency-Keys DISTINTAS para el mismo usuario suman correctamente (race condition sobre el saldo, escenario explícito del PDF)', async () => {
+    const userId = `usr_${randomUUID()}`;
+    const amounts = [10.0, 15.0, 20.0, 25.0, 30.0];
+    const expectedTotal = amounts.reduce((sum, a) => sum + a, 0);
+
+    // A diferencia del test de idempotencia (misma key -> una sola
+    // operación), acá cada request es una operación legítima y distinta.
+    // Lo que se prueba es que `wallet.credit()` (UPDATE ... SET balance =
+    // balance + $1) no pierde ningún incremento cuando N transacciones
+    // concurrentes tocan la misma fila de wallet al mismo tiempo.
+    const responses = await Promise.all(
+      amounts.map((amount) =>
+        cashIn(randomUUID(), {
+          user_id: userId,
+          amount,
+          currency: 'PEN',
+          payment_method: 'card_xyz',
+        }),
+      ),
+    );
+
+    const operationIds = new Set(responses.map((r) => r.body.operation_id));
+    expect(operationIds.size).toBe(amounts.length);
+    responses.forEach((r) => expect(r.body.status).toBe('completed'));
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    // Si se hubiera perdido un update, el balance sería menor a 100 (la suma
+    // de las 5 operaciones), aunque cada una individualmente diga "completed".
+    expect(Number(wallet?.balance)).toBe(expectedTotal);
+  });
+
   it('maneja el fallo del proveedor sin acreditar saldo (amount .01 = fallo simulado)', async () => {
     const userId = `usr_${randomUUID()}`;
     const key = randomUUID();

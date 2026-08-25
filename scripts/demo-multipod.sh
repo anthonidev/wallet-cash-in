@@ -10,7 +10,7 @@
 #   ./scripts/demo-multipod.sh              # 5 requests por pod (10 total)
 #   ./scripts/demo-multipod.sh 10           # 10 requests por pod (20 total)
 #   ./scripts/demo-multipod.sh 5 10.01      # fuerza fallo del proveedor
-#   ./scripts/demo-multipod.sh 5 10.02      # fuerza timeout + reconciliación
+#   ./scripts/demo-multipod.sh 5 10.02      # fuerza timeout + envía el webhook que lo resuelve
 set -euo pipefail
 
 BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
@@ -104,6 +104,7 @@ while IFS='|' read -r pod idx http elapsed; do
   # request que realmente esperó al proveedor y llegó a un estado final —
   # las demás solo leyeron "en curso" y volvieron rápido.
   FINAL_STATUS="$status"
+  FINAL_OP_ID="$op_id"
 done < <(sort -t'|' -k4 -n "$TMPDIR/results.txt")
 
 echo
@@ -129,18 +130,46 @@ else
 fi
 
 echo
-if [[ "$DB_COUNT" == "1" ]]; then
-  case "$FINAL_STATUS" in
-    completed)
-      echo -e "${GREEN}${BOLD}RESULTADO: cash-in exitoso — saldo acreditado una sola vez pese a los $TOTAL requests concurrentes.${RESET}" ;;
-    failed)
-      echo -e "${GREEN}${BOLD}RESULTADO: fallo del proveedor manejado correctamente — la operación quedó FAILED sin acreditar saldo ni duplicar el intento.${RESET}" ;;
-    timeout_reconciling)
-      echo -e "${GREEN}${BOLD}RESULTADO: timeout manejado correctamente — la operación quedó TIMEOUT_RECONCILING esperando confirmación por webhook, sin reintentar el cobro.${RESET}" ;;
-    *)
-      echo -e "${GREEN}${BOLD}RESULTADO: idempotencia multi-pod verificada en la base de datos (estado final: $FINAL_STATUS).${RESET}" ;;
-  esac
-else
+if [[ "$DB_COUNT" != "1" ]]; then
   echo -e "${RED}${BOLD}RESULTADO: FALLO — hay $DB_COUNT operaciones para la misma Idempotency-Key.${RESET}"
   exit 1
 fi
+
+case "$FINAL_STATUS" in
+  completed)
+    echo -e "${GREEN}${BOLD}RESULTADO: cash-in exitoso — saldo acreditado una sola vez pese a los $TOTAL requests concurrentes.${RESET}" ;;
+  failed)
+    echo -e "${GREEN}${BOLD}RESULTADO: fallo del proveedor manejado correctamente — la operación quedó FAILED sin acreditar saldo ni duplicar el intento.${RESET}" ;;
+  timeout_reconciling)
+    echo -e "${GREEN}${BOLD}RESULTADO: timeout manejado correctamente — la operación quedó TIMEOUT_RECONCILING esperando confirmación por webhook, sin reintentar el cobro.${RESET}"
+    echo
+    echo -e "${BOLD}Resolviendo por webhook — esto es literalmente la pregunta central del PDF${RESET}"
+    echo -e "${DIM}(\"el proveedor cobra, hay timeout, ¿cómo evitas cobrar dos veces cuando la confirmación llega tarde?\")${RESET}"
+    echo
+
+    EVENT_ID=$(uuidgen)
+    OCCURRED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    WEBHOOK_HTTP=$(curl -s -o "$TMPDIR/webhook_response.json" -w '%{http_code}' \
+      -X POST "$APP1/webhooks/payment" \
+      -H "Content-Type: application/json" \
+      -d "{\"event_id\":\"$EVENT_ID\",\"operation_id\":\"$FINAL_OP_ID\",\"status\":\"succeeded\",\"amount\":$AMOUNT,\"occurred_at\":\"$OCCURRED_AT\"}")
+    echo -e "  POST /webhooks/payment → HTTP $WEBHOOK_HTTP $(cat "$TMPDIR/webhook_response.json")"
+
+    POST_WEBHOOK_STATUS=$(docker compose exec -T postgres psql -U walletuser -d wallet_cashin -tAc \
+      "SELECT status FROM operations WHERE id = '$FINAL_OP_ID';")
+    POST_WEBHOOK_BALANCE=$(docker compose exec -T postgres psql -U walletuser -d wallet_cashin -tAc \
+      "SELECT balance FROM wallets WHERE user_id = '$USER_ID';")
+
+    echo -e "  operación: ${YELLOW}timeout_reconciling${RESET} → ${GREEN}${BOLD}${POST_WEBHOOK_STATUS}${RESET}"
+    echo -e "  balance:   ${DIM}(sin acreditar)${RESET} → ${GREEN}${BOLD}${POST_WEBHOOK_BALANCE}${RESET}"
+    echo
+    if [[ "$POST_WEBHOOK_STATUS" == "COMPLETED" && "$POST_WEBHOOK_BALANCE" == "$AMOUNT" ]]; then
+      echo -e "${GREEN}${BOLD}RESULTADO: el webhook resolvió la ambigüedad sin que el cliente reintentara el cobro — nunca se llamó al proveedor dos veces.${RESET}"
+    else
+      echo -e "${RED}${BOLD}RESULTADO: el webhook no resolvió la operación como se esperaba (status=$POST_WEBHOOK_STATUS, balance=$POST_WEBHOOK_BALANCE).${RESET}"
+      exit 1
+    fi
+    ;;
+  *)
+    echo -e "${GREEN}${BOLD}RESULTADO: idempotencia multi-pod verificada en la base de datos (estado final: $FINAL_STATUS).${RESET}" ;;
+esac
