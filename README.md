@@ -6,7 +6,8 @@ manejo robusto de webhooks duplicados/fuera de orden.
 
 ## Inicio rápido
 
-Requisitos: Docker y `make` (ya viene instalado en macOS/Linux).
+Requisitos: Docker, `make`, `jq`, `bc`, `uuidgen` (los últimos tres ya vienen en macOS; en Linux
+puede faltar alguno — el script de demo lo valida y avisa si es así).
 
 ```bash
 make demo-up   # Postgres + Redis + migración automática + 2 réplicas de la app (app1, app2)
@@ -32,8 +33,8 @@ local). Índice de este README:
 - **Cómo se logra:** Postgres (`UNIQUE(idempotency_key)`) como fuente de verdad + Redis como lock
   de coordinación de corta duración — nunca al revés. Detalle en la sección de abajo.
 - **Stack:** NestJS 11 · PostgreSQL 18 · Prisma 7 · Redis 8 · Docker Compose.
-- **Estado:** 21 tests en verde (8 unitarios + 13 e2e), demo multi-pod verificada con contenedores
-  reales, 10 hallazgos de una auditoría de código encontrados y corregidos (ver más abajo).
+- **Estado:** 22 tests en verde (8 unitarios + 14 e2e), demo multi-pod verificada con contenedores
+  reales, 15 hallazgos de dos rondas de auditoría de código encontrados y corregidos (ver más abajo).
 
 El razonamiento y las decisiones de diseño completas están en [`docs/`](./docs) — este README es el
 resumen ejecutable. En particular:
@@ -167,7 +168,9 @@ El PDF no da un proveedor real. `FakePaymentProviderService` simula el comportam
 
 ### Requisitos
 
-Node 24+, pnpm 10+, Docker, `make` (viene preinstalado en macOS/Linux).
+Node 24+, pnpm 10+, Docker, `make` (viene preinstalado en macOS/Linux). Para `make demo*` además:
+`jq`, `bc`, `uuidgen`, `curl` (los tres primeros no siempre vienen por defecto en Linux — el script
+los valida al arrancar y avisa claro si falta alguno, en vez de fallar a medias).
 
 Todos los comandos del proyecto están en el `Makefile` — corre `make help` para verlos todos con
 descripción (instalar, desarrollo local, demo, tests, logs, limpiar).
@@ -212,7 +215,7 @@ make test-e2e   # e2e: idempotencia/concurrencia, duplicidad de webhook, éxito,
 `wallet_cashin_test`, Redis logical DB 1) para no pisar los datos de desarrollo — `make test-e2e`
 crea y migra esa DB sola si hace falta (target `test-db`).
 
-Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 13 e2e = 21 tests):
+Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 14 e2e = 22 tests):
 
 | Requisito | Test |
 |---|---|
@@ -223,7 +226,8 @@ Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 13 e2e = 21
 | Fallo del proveedor | `cash-in.e2e-spec.ts`: `amount` `.01`, sin acreditar saldo |
 | (extra) Timeout + reconciliación por webhook | `cash-in` + `webhooks` specs combinados |
 | (extra) Webhook fuera de orden | `webhooks.e2e-spec.ts`: intento de revertir un estado terminal |
-| (extra) Validación de negocio | `cash-in.e2e-spec.ts`: tope de `amount` (400, no 500) y mismatch de moneda (falla limpio, sin mezclar saldo) |
+| (extra) Validación de negocio | `cash-in.e2e-spec.ts`: tope de `amount` (400, no 500) y mismatch de moneda secuencial (falla limpio, sin mezclar saldo) |
+| (extra) Race condition de moneda | `cash-in.e2e-spec.ts`: dos cash-ins concurrentes en monedas distintas para un usuario **nuevo** (sin wallet previa) — exactamente uno completa |
 
 ## Qué le pedí al agente de IA y qué corregí
 
@@ -246,15 +250,24 @@ Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 13 e2e = 21
   del host) sin romper el build local. Ambos se corrigieron con configuración explícita
   (`--experimental-vm-modules`, `importFileExtension = "js"`) en vez de bajar a Prisma 6.
 
-- **Auditoría de código completa antes de entregar.** Con la implementación terminada, se corrió
-  una revisión exhaustiva de todo el repo (no un diff) buscando bugs de correctitud y robustez.
-  Encontró 10 hallazgos reales — el más serio: la demo multi-pod de este README fallaba en un clon
-  nuevo porque el Dockerfile nunca corría migraciones (quedaba enmascarado en desarrollo porque el
-  volumen local ya tenía las tablas de antes). También: un fallo al liberar el lock de Redis podía
-  convertir una operación *ya completada* en un 500 para el cliente, y dos cash-ins en monedas
-  distintas para el mismo usuario se mezclaban en el mismo balance sin error. Los 10 se corrigieron,
-  se cubrieron con 2 tests e2e nuevos, y se re-verificaron end-to-end (incluyendo recrear el stack
-  de Docker desde cero para confirmar el fix de las migraciones).
+- **Dos rondas de auditoría de código completa antes de entregar.** Con la implementación
+  terminada, se corrieron revisiones exhaustivas de todo el repo (no un diff) buscando bugs de
+  correctitud y robustez — 15 hallazgos reales en total, todos corregidos y re-verificados.
+
+  Primera ronda (10 hallazgos): el más serio, la demo multi-pod fallaba en un clon nuevo porque el
+  Dockerfile nunca corría migraciones (quedaba enmascarado en desarrollo porque el volumen local ya
+  tenía las tablas de antes). También: un fallo al liberar el lock de Redis podía convertir una
+  operación *ya completada* en un 500 para el cliente.
+
+  Segunda ronda (5 hallazgos): el más interesante — la corrección de moneda de la primera ronda
+  (leer la wallet antes de cobrar) tenía su propio TOCTOU: dos cash-ins concurrentes para un usuario
+  **nuevo** en monedas distintas podían leer ambos "no existe wallet" y pasar la validación. Al
+  arreglarlo con un `upsert` atómico, un test de concurrencia real reveló algo más sutil: Prisma 7
+  **no** garantiza que dos `upsert()` simultáneos se resuelvan solos vía el `ON CONFLICT` de
+  Postgres — uno de los dos puede recibir una violación de constraint sin manejar. Se corrigió
+  atrapando ese caso igual que ya se hacía en `createPending` (releer la fila que ganó la carrera en
+  vez de propagar el error) — la clase de detalle que solo un test con concurrencia real, no una
+  revisión de código a simple vista, puede sacar a la luz.
 
 ## Estructura del proyecto
 

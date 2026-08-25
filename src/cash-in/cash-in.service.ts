@@ -109,13 +109,23 @@ export class CashInService {
     return null;
   }
 
+  /** Envuelve una transición de estado en su propia transacción — evita
+   * repetir `this.prisma.$transaction((tx) => this.operationsRepo.transitionStatus(tx, ...))`
+   * en cada punto de salida de `process()`. */
+  private transition(
+    operationId: string,
+    status: OperationStatus,
+    data?: Parameters<OperationsRepository['transitionStatus']>[3],
+  ) {
+    return this.prisma.$transaction((tx) =>
+      this.operationsRepo.transitionStatus(tx, operationId, status, data),
+    );
+  }
+
   private async process(operation: Operation): Promise<CashInResponse> {
-    const toProcessing = await this.prisma.$transaction((tx) =>
-      this.operationsRepo.transitionStatus(
-        tx,
-        operation.id,
-        OperationStatus.PROCESSING,
-      ),
+    const toProcessing = await this.transition(
+      operation.id,
+      OperationStatus.PROCESSING,
     );
 
     if (!toProcessing.applied) {
@@ -127,19 +137,26 @@ export class CashInService {
     // Nunca llamar al proveedor (cobrar) si ya sabemos que el crédito
     // posterior va a fallar: la wallet del usuario ya opera en otra moneda.
     // Validar esto ANTES del cobro, no al momento de acreditar.
-    const existingWallet = await this.prisma.wallet.findUnique({
-      where: { userId: operation.userId },
-    });
-    if (existingWallet && existingWallet.currency !== operation.currency) {
-      const rejected = await this.prisma.$transaction((tx) =>
-        this.operationsRepo.transitionStatus(
-          tx,
-          operation.id,
-          OperationStatus.FAILED,
-          {
-            failureReason: `La wallet del usuario ya opera en ${existingWallet.currency}; no se puede acreditar en ${operation.currency}.`,
-          },
-        ),
+    //
+    // OJO: esto tiene que ser el upsert atómico (ensureWallet), NUNCA un
+    // SELECT separado seguido de una comparación — un SELECT-then-compare
+    // es un TOCTOU: dos requests concurrentes para un usuario NUEVO con
+    // monedas distintas leerían ambas "no existe wallet todavía" y las dos
+    // pasarían la validación. El upsert de Postgres (INSERT ... ON CONFLICT)
+    // serializa a nivel de fila: el segundo request en llegar ve el resultado
+    // ya committeado del primero, nunca una wallet a medio crear.
+    const wallet = await this.walletService.ensureWallet(
+      this.prisma,
+      operation.userId,
+      operation.currency,
+    );
+    if (wallet.currency !== operation.currency) {
+      const rejected = await this.transition(
+        operation.id,
+        OperationStatus.FAILED,
+        {
+          failureReason: `La wallet del usuario ya opera en ${wallet.currency}; no se puede acreditar en ${operation.currency}.`,
+        },
       );
       return this.toResponse(rejected.operation);
     }
@@ -154,52 +171,40 @@ export class CashInService {
     if (result === TIMEOUT) {
       // Resultado ambiguo: nunca se reintenta el cobro. Se espera al webhook
       // para resolverlo (ver docs/04-webhooks.md).
-      const timedOut = await this.prisma.$transaction((tx) =>
-        this.operationsRepo.transitionStatus(
-          tx,
-          operation.id,
-          OperationStatus.TIMEOUT_RECONCILING,
-        ),
+      const timedOut = await this.transition(
+        operation.id,
+        OperationStatus.TIMEOUT_RECONCILING,
       );
       return this.toResponse(timedOut.operation);
     }
 
     if (result.status === 'succeeded') {
+      // La wallet ya se garantizó (ensureWallet) antes de cobrar, arriba —
+      // acá solo falta acreditar, dentro de la misma transacción que mueve
+      // la operación a COMPLETED.
       const completed = await this.prisma.$transaction(async (tx) => {
-        const transition = await this.operationsRepo.transitionStatus(
+        const transitionResult = await this.operationsRepo.transitionStatus(
           tx,
           operation.id,
           OperationStatus.COMPLETED,
           { providerReference: result.providerReference },
         );
-        if (transition.applied) {
-          await this.walletService.ensureWallet(
-            tx,
-            operation.userId,
-            operation.currency,
-          );
+        if (transitionResult.applied) {
           await this.walletService.credit(
             tx,
             operation.userId,
             operation.amount,
           );
         }
-        return transition;
+        return transitionResult;
       });
       return this.toResponse(completed.operation);
     }
 
-    const failed = await this.prisma.$transaction((tx) =>
-      this.operationsRepo.transitionStatus(
-        tx,
-        operation.id,
-        OperationStatus.FAILED,
-        {
-          providerReference: result.providerReference,
-          failureReason: 'Pago rechazado por el proveedor',
-        },
-      ),
-    );
+    const failed = await this.transition(operation.id, OperationStatus.FAILED, {
+      providerReference: result.providerReference,
+      failureReason: 'Pago rechazado por el proveedor',
+    });
     return this.toResponse(failed.operation);
   }
 

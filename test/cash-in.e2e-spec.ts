@@ -145,8 +145,12 @@ describe('POST /cash-in (e2e)', () => {
     expect(res.body.status).toBe('failed');
     expect(res.body.new_balance).toBeNull();
 
+    // La wallet SÍ se crea (en 0) — ensureWallet corre antes de cobrar, a
+    // propósito, para poder validar la moneda de forma atómica sin la
+    // ventana de carrera de un SELECT separado (ver cash-in.service.ts). Lo
+    // que importa es que el saldo nunca se mueva de 0.
     const wallet = await prisma.wallet.findUnique({ where: { userId } });
-    expect(wallet).toBeNull();
+    expect(Number(wallet?.balance)).toBe(0);
   });
 
   it('deja la operación en TIMEOUT_RECONCILING cuando el proveedor no responde a tiempo (amount .02), sin acreditar saldo ni cobrar dos veces al reintentar', async () => {
@@ -171,8 +175,9 @@ describe('POST /cash-in (e2e)', () => {
     expect(retry.body.operation_id).toBe(res.body.operation_id);
     expect(retry.body.status).toBe('timeout_reconciling');
 
+    // La wallet SÍ se crea (en 0) — ver nota en el test de fallo de arriba.
     const wallet = await prisma.wallet.findUnique({ where: { userId } });
-    expect(wallet).toBeNull();
+    expect(Number(wallet?.balance)).toBe(0);
   });
 
   it('rechaza el request si falta el header Idempotency-Key', async () => {
@@ -224,5 +229,38 @@ describe('POST /cash-in (e2e)', () => {
     // Si se hubiera mezclado, el balance sería 30 y/o la moneda habría cambiado.
     expect(Number(wallet?.balance)).toBe(25);
     expect(wallet?.currency).toBe('PEN');
+  });
+
+  it('no mezcla monedas bajo carrera real: dos cash-ins concurrentes en monedas distintas para un usuario NUEVO (ninguna wallet previa) solo dejan pasar una', async () => {
+    const userId = `usr_${randomUUID()}`;
+
+    // A diferencia del test anterior (secuencial: la wallet ya existe cuando
+    // llega el segundo request), acá ambos requests son la PRIMERA operación
+    // del usuario, disparados al mismo tiempo — el escenario real que un
+    // SELECT-then-compare no atómico puede dejar pasar (TOCTOU).
+    const [resPen, resUsd] = await Promise.all([
+      cashIn(randomUUID(), {
+        user_id: userId,
+        amount: 25.0,
+        currency: 'PEN',
+        payment_method: 'card_xyz',
+      }),
+      cashIn(randomUUID(), {
+        user_id: userId,
+        amount: 5.0,
+        currency: 'USD',
+        payment_method: 'card_xyz',
+      }),
+    ]);
+
+    const statuses = [resPen.body.status, resUsd.body.status].sort();
+    // Exactamente una completa y la otra falla — nunca las dos completas.
+    expect(statuses).toEqual(['completed', 'failed']);
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    // La wallet queda en una sola moneda, con el balance de una sola
+    // operación (25 o 5, nunca 30, y nunca con la moneda mezclada).
+    expect(['PEN', 'USD']).toContain(wallet?.currency);
+    expect([25, 5]).toContain(Number(wallet?.balance));
   });
 });

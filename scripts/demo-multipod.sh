@@ -16,6 +16,16 @@ set -euo pipefail
 BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 GREEN='\033[32m'; YELLOW='\033[33m'; RED='\033[31m'; CYAN='\033[36m'
 
+MISSING=()
+for bin in docker jq bc uuidgen curl; do
+  command -v "$bin" >/dev/null 2>&1 || MISSING+=("$bin")
+done
+if [[ ${#MISSING[@]} -gt 0 ]]; then
+  echo -e "${RED}Faltan herramientas requeridas: ${MISSING[*]}${RESET}"
+  echo -e "${DIM}En macOS: brew install ${MISSING[*]} (docker ya trae Docker Desktop)${RESET}"
+  exit 1
+fi
+
 APP1="http://localhost:3001"
 APP2="http://localhost:3002"
 REQUESTS_PER_POD="${1:-5}"
@@ -85,6 +95,9 @@ wait
 printf "${BOLD}%-6s %-4s %-6s %-9s %-19s %-10s${RESET}\n" "POD" "#" "HTTP" "TIEMPO" "OPERATION_ID" "ESTADO"
 printf '%s\n' "-------------------------------------------------------------------"
 
+FINAL_STATUS=""
+FINAL_OP_ID=""
+
 while IFS='|' read -r pod idx http elapsed; do
   jsonfile="$TMPDIR/${pod}_${idx}.json"
   status=$(jq -r '.status // "error"' "$jsonfile" 2>/dev/null || echo "error")
@@ -100,11 +113,15 @@ while IFS='|' read -r pod idx http elapsed; do
   printf "%-6s %-4s %-6s %-9s %-19s ${color}%-10s${RESET}\n" \
     "$pod" "$idx" "$http" "${elapsed}s" "${op_id:0:18}" "$status"
 
-  # La última fila (mayor tiempo, la lista va ordenada ascendente) es la
-  # request que realmente esperó al proveedor y llegó a un estado final —
-  # las demás solo leyeron "en curso" y volvieron rápido.
-  FINAL_STATUS="$status"
-  FINAL_OP_ID="$op_id"
+  # No asumir que la fila más lenta es la que realmente resolvió la
+  # operación — bajo contención de CPU (muchos curls + docker en la misma
+  # máquina) un seguidor esperando el retry de waitForInFlightOperation
+  # puede tardar más que el ganador sin haber llegado a un estado final.
+  # Solo se toma como "resultado" una fila que sí salió de pending/processing.
+  case "$status" in
+    pending | processing) : ;;
+    *) FINAL_STATUS="$status"; FINAL_OP_ID="$op_id" ;;
+  esac
 done < <(sort -t'|' -k4 -n "$TMPDIR/results.txt")
 
 echo
@@ -123,11 +140,16 @@ DB_BALANCE=$(docker compose exec -T postgres psql -U walletuser -d wallet_cashin
   "SELECT balance FROM wallets WHERE user_id = '$USER_ID';")
 
 echo -e "  operations con esta key en la DB: ${BOLD}${DB_COUNT}${RESET} (esperado: 1)"
-if [[ -n "$DB_BALANCE" ]]; then
-  echo -e "  balance final de $USER_ID:        ${BOLD}${DB_BALANCE}${RESET} (esperado: $AMOUNT)"
+# La wallet se crea (en 0) antes de cobrar, incluso si el cobro termina en
+# fallo/timeout — así que "esperado" depende del escenario, no siempre es
+# el amount completo (ver docs/03: ensureWallet corre antes del cobro para
+# validar la moneda de forma atómica).
+if [[ "$CENTS" == "00" || ( "$CENTS" != "01" && "$CENTS" != "02" ) ]]; then
+  EXPECTED_BALANCE="$AMOUNT"
 else
-  echo -e "  ${DIM}(sin saldo acreditado aún — normal si amount forzó fallo/timeout)${RESET}"
+  EXPECTED_BALANCE="0.00 (sin acreditar todavía)"
 fi
+echo -e "  balance final de $USER_ID:        ${BOLD}${DB_BALANCE:-0.00}${RESET} (esperado: $EXPECTED_BALANCE)"
 
 echo
 if [[ "$DB_COUNT" != "1" ]]; then
@@ -136,6 +158,9 @@ if [[ "$DB_COUNT" != "1" ]]; then
 fi
 
 case "$FINAL_STATUS" in
+  "")
+    echo -e "${YELLOW}${BOLD}RESULTADO: idempotencia OK en la DB, pero ningún request llegó a un estado final todavía (todos pending/processing) — la operación sigue en curso, probablemente por carga en la máquina. Volvé a correr en unos segundos.${RESET}"
+    exit 1 ;;
   completed)
     echo -e "${GREEN}${BOLD}RESULTADO: cash-in exitoso — saldo acreditado una sola vez pese a los $TOTAL requests concurrentes.${RESET}" ;;
   failed)

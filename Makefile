@@ -8,8 +8,8 @@ help: ## Muestra esta ayuda
 install: ## Instala dependencias (pnpm)
 	pnpm install
 
-infra-up: ## Levanta solo Postgres + Redis (desarrollo local)
-	docker compose up -d postgres redis
+infra-up: ## Levanta solo Postgres + Redis (desarrollo local) y espera a que pasen sus healthchecks
+	docker compose up -d --wait postgres redis
 
 migrate: ## Aplica migraciones a la DB de desarrollo
 	pnpm exec prisma migrate deploy
@@ -36,7 +36,7 @@ test-e2e: test-db ## Tests e2e (idempotencia, concurrencia, webhooks, fallos)
 	pnpm run test:e2e
 
 demo-up: ## Levanta el stack completo: Postgres + Redis + migración + app1/app2
-	docker compose up -d --build
+	docker compose up -d --build --wait
 
 demo: ## Demo de idempotencia multi-pod (escenario de éxito)
 	./scripts/demo-multipod.sh
