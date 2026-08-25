@@ -4,6 +4,20 @@ Challenge técnico — Senior Backend Developer, Ligo Tech. Servicio de recarga 
 vía pasarela de pagos externa, con idempotencia real multi-pod, máquina de estados explícita y
 manejo robusto de webhooks duplicados/fuera de orden.
 
+## Resumen
+
+- **Qué hace:** recibe `POST /cash-in`, cobra a un proveedor de pagos (simulado) y acredita saldo;
+  recibe `POST /webhooks/payment` para confirmar el resultado de forma asíncrona.
+- **La garantía central:** la misma `Idempotency-Key`, enviada una vez o cien veces, a un pod o a
+  cinco, produce **una sola** operación y **un solo** cobro — nunca se llama al proveedor dos veces
+  para la misma operación.
+- **Cómo se logra:** Postgres (`UNIQUE(idempotency_key)`) como fuente de verdad + Redis como lock
+  de coordinación de corta duración — nunca al revés. Detalle en la sección de abajo.
+- **Stack:** NestJS 11 · PostgreSQL 18 · Prisma 7 · Redis 8 · Docker Compose.
+- **Estado:** 20 tests en verde (8 unitarios + 12 e2e), demo multi-pod verificada con contenedores
+  reales, 10 hallazgos de una auditoría de código encontrados y corregidos (ver más abajo).
+- **Para levantarlo y probarlo ya:** ver [Cómo correr](#cómo-correr) — `make demo-up && make demo`.
+
 El razonamiento y las decisiones de diseño completas están en [`docs/`](./docs) — este README es el
 resumen ejecutable. En particular:
 
@@ -136,67 +150,67 @@ El PDF no da un proveedor real. `FakePaymentProviderService` simula el comportam
 
 ### Requisitos
 
-Node 24+, pnpm 10+, Docker.
+Node 24+, pnpm 10+, Docker, `make` (viene preinstalado en macOS/Linux).
 
-### Desarrollo local
+Todos los comandos del proyecto están en el `Makefile` — `make help` los lista con descripción:
 
 ```bash
-pnpm install
-docker compose up -d postgres redis
-pnpm exec prisma migrate deploy   # o `prisma migrate dev` en la primera vez
-pnpm run start:dev
+$ make help
+  build          Compila el proyecto (tsc)
+  clean          Detiene y borra contenedores + volúmenes (reset total, simula un clon nuevo)
+  demo-fail      Demo forzando fallo del proveedor
+  demo-timeout   Demo forzando timeout + reconciliación por webhook
+  demo-up        Levanta el stack completo: Postgres + Redis + migración + app1/app2
+  demo           Demo de idempotencia multi-pod (escenario de éxito)
+  dev            Levanta infra + corre la app en modo watch
+  down           Detiene los contenedores (conserva los datos)
+  help           Muestra esta ayuda
+  infra-up       Levanta solo Postgres + Redis (desarrollo local)
+  install        Instala dependencias (pnpm)
+  lint           Lint + type-check
+  logs           Logs en vivo de app1 y app2
+  migrate        Aplica migraciones a la DB de desarrollo
+  test-db        Crea y migra la DB de test (wallet_cashin_test), si hace falta
+  test-e2e       Tests e2e (idempotencia, concurrencia, webhooks, fallos)
+  test           Tests unitarios (máquina de estados)
 ```
 
-### Stack completo con 2 réplicas (demo multi-pod)
+### Desarrollo local (un solo pod, para iterar)
 
 ```bash
-docker compose up -d --build
+make install
+make dev   # infra-up + migrate + start:dev
 ```
 
-Levanta Postgres, Redis, y **dos instancias independientes** de la app (`app1` en `:3001`, `app2`
-en `:3002`) compartiendo la misma base de datos y Redis — exactamente el escenario "5 pods reciben
-la misma Idempotency-Key" del PDF.
-
-Verificación real (no simulada) de idempotencia multi-pod:
+### Demo multi-pod (el escenario "5 pods, misma Idempotency-Key" del PDF)
 
 ```bash
-./scripts/demo-multipod.sh          # 5 requests por pod (10 total), amount .00 = éxito
-./scripts/demo-multipod.sh 10       # 10 requests por pod (20 total)
-./scripts/demo-multipod.sh 5 10.01  # fuerza fallo del proveedor
-./scripts/demo-multipod.sh 5 10.02  # fuerza timeout + reconciliación
+make demo-up   # Postgres + Redis + migración automática + app1 (:3001) + app2 (:3002)
+make demo      # dispara 10 requests concurrentes repartidos entre los 2 pods
 ```
 
-Dispara N requests concurrentes con la misma `Idempotency-Key` repartidos entre `app1` y `app2`,
-muestra una tabla con pod/estado/tiempo de cada respuesta, y confirma directamente en Postgres
-(no solo por la respuesta HTTP) que solo existe **una** operación y que el saldo no se duplicó.
+`make demo` muestra una tabla (pod / HTTP / tiempo / estado) y confirma directamente en Postgres
+—no solo por la respuesta HTTP— que solo existe **una** operación y que el saldo no se duplicó.
+También hay `make demo-fail` (fuerza fallo del proveedor) y `make demo-timeout` (fuerza timeout +
+reconciliación por webhook). Detalle del script y el equivalente manual con `curl` en
+[`scripts/demo-multipod.sh`](./scripts/demo-multipod.sh).
 
-Equivalente manual con `curl`, por si prefieres verlo sin el script:
+Para repetir la demo simulando un clon nuevo del repo (Postgres vacío de verdad):
 
 ```bash
-KEY=$(uuidgen)
-for i in 1 2 3 4 5; do
-  curl -s -X POST http://localhost:3001/cash-in -H "Content-Type: application/json" \
-    -H "Idempotency-Key: $KEY" \
-    -d '{"user_id":"usr_demo","amount":33.00,"currency":"PEN","payment_method":"card_xyz"}' &
-  curl -s -X POST http://localhost:3002/cash-in -H "Content-Type: application/json" \
-    -H "Idempotency-Key: $KEY" \
-    -d '{"user_id":"usr_demo","amount":33.00,"currency":"PEN","payment_method":"card_xyz"}' &
-done
-wait
+make clean && make demo-up && make demo
 ```
 
 ### Tests
 
 ```bash
-pnpm test          # unitarios (máquina de estados)
-pnpm run test:e2e  # e2e: idempotencia/concurrencia, duplicidad de webhook, éxito, fallo, timeout
+make test       # unitarios (máquina de estados)
+make test-e2e   # e2e: idempotencia/concurrencia, duplicidad de webhook, éxito, fallo, timeout
 ```
 
-`test:e2e` corre contra una base de datos y Redis de test dedicados (`.env.test`, DB
-`wallet_cashin_test`, Redis logical DB 1) para no pisar los datos de desarrollo. Requiere que
-`docker compose up -d postgres redis` esté corriendo y que las migraciones se hayan aplicado a esa
-DB (`DATABASE_URL=... pnpm exec prisma migrate deploy`, ver `docs/00-spec.md` si hace falta crear
-la base `wallet_cashin_test`).
+`test-e2e` corre contra una base de datos y Redis de test dedicados (`.env.test`, DB
+`wallet_cashin_test`, Redis logical DB 1) para no pisar los datos de desarrollo — `make test-e2e`
+crea y migra esa DB sola si hace falta (target `test-db`).
 
 Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 12 e2e = 20 tests):
 
@@ -257,6 +271,7 @@ prisma/             # schema + migraciones
 docs/               # spec y decisiones de diseño (ver arriba)
 docker-compose.yml  # postgres + redis + 2 réplicas de la app
 scripts/            # demo-multipod.sh — verificación en vivo de idempotencia multi-pod
+Makefile            # make help — todos los comandos (dev, demo, tests)
 ```
 
 ## Limitaciones conocidas / trabajo futuro
