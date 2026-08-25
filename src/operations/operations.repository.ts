@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Prisma, type Operation } from '../../generated/prisma/client';
 import { OperationStatus } from '../../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
@@ -19,6 +19,8 @@ export interface TransitionResult {
 
 @Injectable()
 export class OperationsRepository {
+  private readonly logger = new Logger(OperationsRepository.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   findByIdempotencyKey(idempotencyKey: string): Promise<Operation | null> {
@@ -87,6 +89,19 @@ export class OperationsRepository {
     });
 
     if (!canTransition(current.status, nextStatus)) {
+      if (current.status === nextStatus) {
+        // Re-aplicar el mismo estado (ej. webhook duplicado ya procesado) es
+        // benigno y esperado, no una anomalía.
+        this.logger.debug(
+          `Transición no-op operation=${operationId}: ya está en ${current.status}`,
+        );
+      } else {
+        // Esto sí es una anomalía real: algo intentó mover la operación
+        // fuera de un estado terminal, o saltarse la máquina de estados.
+        this.logger.warn(
+          `Transición rechazada operation=${operationId}: ${current.status} -> ${nextStatus} no es válida`,
+        );
+      }
       return { applied: false, operation: current };
     }
 

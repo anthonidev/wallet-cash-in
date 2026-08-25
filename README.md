@@ -190,7 +190,7 @@ pnpm run test:e2e  # e2e: idempotencia/concurrencia, duplicidad de webhook, éxi
 DB (`DATABASE_URL=... pnpm exec prisma migrate deploy`, ver `docs/00-spec.md` si hace falta crear
 la base `wallet_cashin_test`).
 
-Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 10 e2e = 18 tests):
+Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 12 e2e = 20 tests):
 
 | Requisito | Test |
 |---|---|
@@ -200,6 +200,7 @@ Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 10 e2e = 18
 | Fallo del proveedor | `cash-in.e2e-spec.ts`: `amount` `.01`, sin acreditar saldo |
 | (extra) Timeout + reconciliación por webhook | `cash-in` + `webhooks` specs combinados |
 | (extra) Webhook fuera de orden | `webhooks.e2e-spec.ts`: intento de revertir un estado terminal |
+| (extra) Validación de negocio | `cash-in.e2e-spec.ts`: tope de `amount` (400, no 500) y mismatch de moneda (falla limpio, sin mezclar saldo) |
 
 ## Qué le pedí al agente de IA y qué corregí
 
@@ -221,6 +222,16 @@ Cobertura mínima exigida por el PDF, todo verificado (8 unitarios + 10 e2e = 18
   corre `prisma generate` soporta TypeScript nativo — rompía el build de Docker (Node distinto al
   del host) sin romper el build local. Ambos se corrigieron con configuración explícita
   (`--experimental-vm-modules`, `importFileExtension = "js"`) en vez de bajar a Prisma 6.
+
+- **Auditoría de código completa antes de entregar.** Con la implementación terminada, se corrió
+  una revisión exhaustiva de todo el repo (no un diff) buscando bugs de correctitud y robustez.
+  Encontró 10 hallazgos reales — el más serio: la demo multi-pod de este README fallaba en un clon
+  nuevo porque el Dockerfile nunca corría migraciones (quedaba enmascarado en desarrollo porque el
+  volumen local ya tenía las tablas de antes). También: un fallo al liberar el lock de Redis podía
+  convertir una operación *ya completada* en un 500 para el cliente, y dos cash-ins en monedas
+  distintas para el mismo usuario se mezclaban en el mismo balance sin error. Los 10 se corrigieron,
+  se cubrieron con 2 tests e2e nuevos, y se re-verificaron end-to-end (incluyendo recrear el stack
+  de Docker desde cero para confirmar el fix de las migraciones).
 
 ## Estructura del proyecto
 

@@ -4,6 +4,7 @@ import {
   IsPositive,
   IsString,
   Length,
+  Max,
 } from 'class-validator';
 
 /**
@@ -15,8 +16,13 @@ export class CreateCashInDto {
   @IsNotEmpty()
   user_id: string;
 
+  // Tope de negocio razonable para un cash-in, muy por debajo de la
+  // capacidad real de Decimal(18,2) — sin esto, un amount absurdamente
+  // grande pasa la validación y revienta como overflow numérico sin manejar
+  // en Postgres (500 en vez de un 400 claro).
   @IsNumber({ maxDecimalPlaces: 2 })
   @IsPositive()
+  @Max(1_000_000)
   amount: number;
 
   @IsString()

@@ -156,4 +156,42 @@ describe('POST /cash-in (e2e)', () => {
 
     expect(res.status).toBe(400);
   });
+
+  it('rechaza un amount que excede el tope de negocio con 400, no con un 500 de overflow de DB', async () => {
+    const res = await cashIn(randomUUID(), {
+      user_id: `usr_${randomUUID()}`,
+      amount: 999_999_999,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    });
+
+    expect(res.status).toBe(400);
+  });
+
+  it('rechaza (sin mezclar saldo) un cash-in en una moneda distinta a la ya registrada en la wallet del usuario', async () => {
+    const userId = `usr_${randomUUID()}`;
+
+    const first = await cashIn(randomUUID(), {
+      user_id: userId,
+      amount: 25.0,
+      currency: 'PEN',
+      payment_method: 'card_xyz',
+    });
+    expect(first.body.status).toBe('completed');
+
+    const second = await cashIn(randomUUID(), {
+      user_id: userId,
+      amount: 5.0,
+      currency: 'USD',
+      payment_method: 'card_xyz',
+    });
+
+    expect(second.status).toBe(200);
+    expect(second.body.status).toBe('failed');
+
+    const wallet = await prisma.wallet.findUnique({ where: { userId } });
+    // Si se hubiera mezclado, el balance sería 30 y/o la moneda habría cambiado.
+    expect(Number(wallet?.balance)).toBe(25);
+    expect(wallet?.currency).toBe('PEN');
+  });
 });

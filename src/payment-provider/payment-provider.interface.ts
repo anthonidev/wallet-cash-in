@@ -12,5 +12,10 @@ export interface ChargeResult {
 export const PAYMENT_PROVIDER = 'PAYMENT_PROVIDER';
 
 export interface PaymentProvider {
-  charge(params: ChargeParams): Promise<ChargeResult>;
+  /**
+   * `signal` se aborta cuando el caller deja de esperar (timeout propio).
+   * Una implementación real debe pasarlo al cliente HTTP subyacente
+   * (fetch/axios) para cancelar la conexión en vez de dejarla viva.
+   */
+  charge(params: ChargeParams, signal?: AbortSignal): Promise<ChargeResult>;
 }

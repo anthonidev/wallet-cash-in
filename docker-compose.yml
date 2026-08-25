@@ -27,6 +27,22 @@ services:
       timeout: 3s
       retries: 10
 
+  # Job de un solo uso: aplica las migraciones antes de que arranque
+  # cualquier réplica. Reusa el stage `build` (tiene el CLI de prisma, que el
+  # stage de runtime deliberadamente no incluye). Sin esto, `docker compose
+  # up -d --build` en un clon nuevo levanta app1/app2 contra un Postgres sin
+  # tablas.
+  migrate:
+    build:
+      context: .
+      target: build
+    environment:
+      DATABASE_URL: postgresql://walletuser:walletpass@postgres:5432/wallet_cashin?schema=public
+    command: ["pnpm", "exec", "prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # Dos "pods" independientes del mismo servicio, compartiendo el mismo
   # Postgres y Redis. Sirven para demostrar que la idempotencia es real
   # multi-pod: una Idempotency-Key enviada a app1 y a app2 al mismo tiempo
@@ -47,6 +63,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   app2:
     build: .
@@ -64,6 +82,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   postgres_data:

@@ -6,8 +6,24 @@ import type {
   PaymentProvider,
 } from './payment-provider.interface';
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Se resuelve tras `ms`, o se rechaza antes si `signal` se aborta — evita
+ * dejar un timer vivo en segundo plano cuando el caller deja de esperar. */
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('aborted'));
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(new Error('aborted'));
+      },
+      { once: true },
+    );
+  });
 }
 
 /**
@@ -26,7 +42,10 @@ function delay(ms: number): Promise<void> {
 export class FakePaymentProviderService implements PaymentProvider {
   private readonly logger = new Logger(FakePaymentProviderService.name);
 
-  async charge(params: ChargeParams): Promise<ChargeResult> {
+  async charge(
+    params: ChargeParams,
+    signal?: AbortSignal,
+  ): Promise<ChargeResult> {
     const cents = Math.round(params.amount * 100) % 100;
     const providerReference = `prov_${randomUUID()}`;
 
@@ -36,11 +55,12 @@ export class FakePaymentProviderService implements PaymentProvider {
       );
       // Nunca resuelve dentro de un timeout razonable; el caller debe correr
       // esto contra su propio timeout y tratarlo como TIMEOUT_RECONCILING.
-      await delay(60_000);
+      // Si el caller aborta, el delay se rechaza y liberamos el timer.
+      await delay(60_000, signal);
       return { providerReference, status: 'succeeded' };
     }
 
-    await delay(100 + Math.random() * 400);
+    await delay(100 + Math.random() * 400, signal);
 
     if (cents === 1) {
       return { providerReference, status: 'failed' };
