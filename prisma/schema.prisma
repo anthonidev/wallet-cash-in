@@ -1,0 +1,68 @@
+// Prisma schema — Wallet Cash-In
+// Ver docs/02-data-model.md para el razonamiento detrás de cada entidad.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../generated/prisma"
+  moduleFormat        = "cjs"
+  // Fuerza imports relativos con extensión .js sin importar si el Node que
+  // corre `prisma generate` soporta ejecutar .ts nativamente (detectado en
+  // Docker con Node 24.19: generaba imports .ts, que tsc no reescribe al
+  // compilar, rompiendo el require() en runtime). Ver docs/06-ai-usage-log.md.
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OperationStatus {
+  PENDING
+  PROCESSING
+  TIMEOUT_RECONCILING
+  COMPLETED
+  FAILED
+}
+
+model Wallet {
+  id        String   @id @default(uuid())
+  userId    String   @unique @map("user_id")
+  balance   Decimal  @default(0) @db.Decimal(18, 2)
+  currency  String   @db.VarChar(3)
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("wallets")
+}
+
+model Operation {
+  id              String           @id @default(uuid())
+  idempotencyKey  String           @unique @map("idempotency_key")
+  userId          String           @map("user_id")
+  amount          Decimal          @db.Decimal(18, 2)
+  currency        String           @db.VarChar(3)
+  paymentMethod   String           @map("payment_method")
+  status          OperationStatus  @default(PENDING)
+  providerReference String?        @map("provider_reference")
+  failureReason   String?          @map("failure_reason")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  webhookEvents WebhookEvent[]
+
+  @@index([userId])
+  @@map("operations")
+}
+
+model WebhookEvent {
+  id               String    @id @default(uuid())
+  providerEventId  String    @unique @map("provider_event_id")
+  operationId      String?   @map("operation_id")
+  operation        Operation? @relation(fields: [operationId], references: [id])
+  eventType        String    @map("event_type")
+  payload          Json
+  receivedAt       DateTime  @default(now()) @map("received_at")
+  processedAt      DateTime? @map("processed_at")
+
+  @@index([operationId])
+  @@map("webhook_events")
+}
