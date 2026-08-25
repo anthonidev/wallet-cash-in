@@ -1,0 +1,9 @@
+node_modules
+dist
+generated
+coverage
+docs
+*.md
+.env
+.env.test
+.git

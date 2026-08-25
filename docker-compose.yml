@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: walletuser
+      POSTGRES_PASSWORD: walletpass
+      POSTGRES_DB: wallet_cashin
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U walletuser -d wallet_cashin"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Dos "pods" independientes del mismo servicio, compartiendo el mismo
+  # Postgres y Redis. Sirven para demostrar que la idempotencia es real
+  # multi-pod: una Idempotency-Key enviada a app1 y a app2 al mismo tiempo
+  # debe producir una única operación (ver README "Demo multi-pod").
+  app1:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://walletuser:walletpass@postgres:5432/wallet_cashin?schema=public
+      REDIS_URL: redis://redis:6379
+      PORT: 3000
+      PAYMENT_PROVIDER_TIMEOUT_MS: 5000
+      IDEMPOTENCY_LOCK_TTL_SECONDS: 30
+    ports:
+      - "3001:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  app2:
+    build: .
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://walletuser:walletpass@postgres:5432/wallet_cashin?schema=public
+      REDIS_URL: redis://redis:6379
+      PORT: 3000
+      PAYMENT_PROVIDER_TIMEOUT_MS: 5000
+      IDEMPOTENCY_LOCK_TTL_SECONDS: 30
+    ports:
+      - "3002:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
